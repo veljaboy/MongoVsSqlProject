@@ -98,16 +98,22 @@ public class BenchmarkRunnerService
                 mongoSchemaCreateMs = await _mongoService.InsertWithJsonSchemaAsync(data.MongoEmbeddedStudents);
             }
 
+            var requestedCloud = options.CloudConnectionString?.Trim();
+            bool requestedValid = !string.IsNullOrWhiteSpace(requestedCloud)
+                && (requestedCloud.StartsWith("mongodb://", StringComparison.OrdinalIgnoreCase)
+                    || requestedCloud.StartsWith("mongodb+srv://", StringComparison.OrdinalIgnoreCase));
+            string? cloudConn = requestedValid ? requestedCloud : _mongoService.GetAtlasConnectionString();
+
             long? mongoCloudCreateMs = null;
             bool runCloudForThisScale = options.IncludeCloudComparison
-                                        && !string.IsNullOrWhiteSpace(options.CloudConnectionString)
+                                        && !string.IsNullOrWhiteSpace(cloudConn)
                                         && scale <= 10000; // Schutz vor Atlas Free-Tier Quota-Limit bei 100k
             if (runCloudForThisScale)
             {
                 mongoCloudCreateMs = await _mongoService.InsertEmbeddedBatchAsync(
                     data.MongoEmbeddedStudents,
                     withIndex: false,
-                    connString: options.CloudConnectionString);
+                    connString: cloudConn);
             }
 
             // ----------------------------------------------------------------
@@ -139,10 +145,10 @@ public class BenchmarkRunnerService
             long? cloudFind1 = null, cloudFind2 = null, cloudFind3 = null, cloudFind4 = null;
             if (runCloudForThisScale)
             {
-                cloudFind1 = (await _mongoService.FindEmbeddedWithoutFilterAsync(options.CloudConnectionString)).ElapsedMs;
-                cloudFind2 = (await _mongoService.FindEmbeddedWithFilterAsync("Wien", 350, options.CloudConnectionString)).ElapsedMs;
-                cloudFind3 = (await _mongoService.FindEmbeddedWithFilterAndProjectionAsync("Wien", 350, options.CloudConnectionString)).ElapsedMs;
-                cloudFind4 = (await _mongoService.FindEmbeddedWithFilterProjectionAndSortAsync("Wien", 350, options.CloudConnectionString)).ElapsedMs;
+                cloudFind1 = (await _mongoService.FindEmbeddedWithoutFilterAsync(cloudConn)).ElapsedMs;
+                cloudFind2 = (await _mongoService.FindEmbeddedWithFilterAsync("Wien", 350, cloudConn)).ElapsedMs;
+                cloudFind3 = (await _mongoService.FindEmbeddedWithFilterAndProjectionAsync("Wien", 350, cloudConn)).ElapsedMs;
+                cloudFind4 = (await _mongoService.FindEmbeddedWithFilterProjectionAndSortAsync("Wien", 350, cloudConn)).ElapsedMs;
             }
 
             // Optional: Index-Vergleich (+1.0 Punkt) - Jetzt Index auf Embedded setzen und Reads erneut messen!
@@ -202,6 +208,13 @@ public class BenchmarkRunnerService
                 refUpdAll = (await _mongoService.UpdateReferencedWithoutFilterAsync()).ElapsedMs;
             }
 
+            long? cloudUpdFilter = null, cloudUpdAll = null;
+            if (runCloudForThisScale)
+            {
+                cloudUpdFilter = (await _mongoService.UpdateEmbeddedWithFilterAsync("Wien", cloudConn)).ElapsedMs;
+                cloudUpdAll = (await _mongoService.UpdateEmbeddedWithoutFilterAsync(cloudConn)).ElapsedMs;
+            }
+
             // ----------------------------------------------------------------
             // 5. 1x DELETE mit Filter (City == "Innsbruck")
             // ----------------------------------------------------------------
@@ -217,6 +230,12 @@ public class BenchmarkRunnerService
             if (options.IncludeReferencingComparison && scale <= 10000)
             {
                 refDel = (await _mongoService.DeleteReferencedWithFilterAsync("Innsbruck")).ElapsedMs;
+            }
+
+            long? cloudDel = null;
+            if (runCloudForThisScale)
+            {
+                cloudDel = (await _mongoService.DeleteEmbeddedWithFilterAsync("Innsbruck", cloudConn)).ElapsedMs;
             }
 
             // Falls Index-Vergleich aktiv: Insert & Delete MIT gesetztem Index messen
@@ -302,6 +321,7 @@ public class BenchmarkRunnerService
                 MongoEmbeddedMs = mongoUpdFilter.ElapsedMs,
                 MongoIndexedMs = idxUpdFilter,
                 MongoReferencedMs = refUpdFilter,
+                MongoCloudMs = cloudUpdFilter,
                 AffectedOrReturnedCount = (int)mongoUpdFilter.Affected
             });
 
@@ -312,6 +332,7 @@ public class BenchmarkRunnerService
                 MongoEmbeddedMs = mongoUpdAll.ElapsedMs,
                 MongoIndexedMs = idxUpdAll,
                 MongoReferencedMs = refUpdAll,
+                MongoCloudMs = cloudUpdAll,
                 AffectedOrReturnedCount = (int)mongoUpdAll.Affected
             });
 
@@ -322,6 +343,7 @@ public class BenchmarkRunnerService
                 MongoEmbeddedMs = mongoDel.ElapsedMs,
                 MongoIndexedMs = idxDelMs,
                 MongoReferencedMs = refDel,
+                MongoCloudMs = cloudDel,
                 AffectedOrReturnedCount = (int)mongoDel.Deleted
             });
 
@@ -362,7 +384,10 @@ public class BenchmarkRunnerService
         // Zum Abschluss: Sinnvollen Grundbestand (100 Schüler) in der Embedded Collection belassen,
         // damit man im Frontend sofort Daten sieht und CRUD-Buttons testen kann.
         var defaultFrontendData = _generator.GenerateData(100);
+        await _sqlService.InsertBatchAsync(defaultFrontendData);
         await _mongoService.InsertEmbeddedBatchAsync(defaultFrontendData.MongoEmbeddedStudents, withIndex: true);
+        await _mongoService.InsertReferencedBatchAsync(defaultFrontendData);
+        await _mongoService.InsertWithJsonSchemaAsync(defaultFrontendData.MongoEmbeddedStudents);
 
         report.CombinedAsciiOutput = asciiBuilder.ToString();
         return report;

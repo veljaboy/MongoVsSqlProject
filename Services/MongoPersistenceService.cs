@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using MongoDB.Bson;
 using MongoDB.Driver;
@@ -11,6 +12,7 @@ public class MongoPersistenceService
     private string _currentConnectionString;
     private readonly string _databaseName;
     private readonly LocalBsonDocumentStore _fallbackStore = new();
+    private readonly ConcurrentDictionary<string, MongoClient> _clientCache = new();
     private bool _useFallbackStore;
 
     public const string EmbeddedCollectionName = "students_embedded";
@@ -38,13 +40,24 @@ public class MongoPersistenceService
     public string GetCurrentConnectionString() =>
         _useFallbackStore ? "mongodb://localhost:27017 (In-Process BSON Engine aktiv)" : _currentConnectionString;
 
+    public string GetAtlasConnectionString() =>
+        _config["DatabaseSettings:MongoAtlasConnection"] ?? "";
+
     private IMongoDatabase GetDatabase(string? overrideConnectionString = null)
     {
-        var conn = string.IsNullOrWhiteSpace(overrideConnectionString) ? _currentConnectionString : overrideConnectionString;
-        var settings = MongoClientSettings.FromConnectionString(conn);
-        settings.ConnectTimeout = TimeSpan.FromSeconds(1);
-        settings.ServerSelectionTimeout = TimeSpan.FromSeconds(1);
-        var client = new MongoClient(settings);
+        var conn = string.IsNullOrWhiteSpace(overrideConnectionString) ? _currentConnectionString : overrideConnectionString.Trim();
+        bool isRemote = !string.IsNullOrWhiteSpace(overrideConnectionString)
+                        || conn.StartsWith("mongodb+srv://", StringComparison.OrdinalIgnoreCase);
+
+        var client = _clientCache.GetOrAdd(conn, c =>
+        {
+            var settings = MongoClientSettings.FromConnectionString(c);
+            var timeout = TimeSpan.FromSeconds(isRemote ? 15 : 1);
+            settings.ConnectTimeout = timeout;
+            settings.ServerSelectionTimeout = timeout;
+            return new MongoClient(settings);
+        });
+
         return client.GetDatabase(_databaseName);
     }
 
@@ -756,8 +769,22 @@ public class MongoPersistenceService
             return results;
         }
 
-        await ResetSchemaValidatedCollectionAsync(connString);
         var db = GetDatabase(connString);
+        try
+        {
+            var modCommand = new BsonDocument
+            {
+                { "collMod", SchemaValidatedCollectionName },
+                { "validator", GetJsonSchemaDefinition() },
+                { "validationLevel", "strict" },
+                { "validationAction", "error" }
+            };
+            await db.RunCommandAsync<BsonDocument>(modCommand);
+        }
+        catch
+        {
+            await ResetSchemaValidatedCollectionAsync(connString);
+        }
         var col = db.GetCollection<BsonDocument>(SchemaValidatedCollectionName);
 
         foreach (var tc in testCases)
@@ -834,7 +861,7 @@ public class MongoPersistenceService
         var finalFilter = filters.Count > 0 ? filterBuilder.And(filters) : filterBuilder.Empty;
 
         return await col.Find(finalFilter)
-            .SortBy(x => x.StudentId)
+            .SortByDescending(x => x.StudentId)
             .Limit(limit)
             .ToListAsync();
     }
@@ -849,11 +876,20 @@ public class MongoPersistenceService
         var db = GetDatabase();
         var col = db.GetCollection<MongoStudentEmbedded>(EmbeddedCollectionName);
 
+        var latest = await col.Find(Builders<MongoStudentEmbedded>.Filter.Empty)
+            .SortByDescending(x => x.StudentId)
+            .Limit(1)
+            .FirstOrDefaultAsync();
+        int nextId = (latest?.StudentId ?? 0) + 1;
+
         if (string.IsNullOrWhiteSpace(student.Id))
         {
-            int nextId = (int)await col.CountDocumentsAsync(Builders<MongoStudentEmbedded>.Filter.Empty) + 1;
             student.StudentId = nextId;
             student.Id = $"STU-{nextId:D6}";
+        }
+        else if (student.StudentId <= 0)
+        {
+            student.StudentId = nextId;
         }
 
         await col.ReplaceOneAsync(

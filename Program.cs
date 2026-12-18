@@ -4,6 +4,7 @@ using MongoVsSqlProject.Models.Mongo;
 using MongoVsSqlProject.Services;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Configuration.AddJsonFile("appsettings.Development.json", optional: true, reloadOnChange: true);
 
 // SQL DbContext konfigurieren (Standard: SQLite lokal ohne Zusatzsetup, optional PostgreSQL via Docker)
 var sqlProvider = builder.Configuration["DatabaseSettings:SqlProvider"] ?? "Sqlite";
@@ -12,7 +13,7 @@ builder.Services.AddDbContextFactory<SchoolSqlDbContext>(options =>
     if (sqlProvider.Equals("Postgres", StringComparison.OrdinalIgnoreCase))
     {
         var pgConn = builder.Configuration["DatabaseSettings:PostgresConnection"];
-        options.UseNpgsql(pgConn);
+        options.UseNpgsql(pgConn, npgsql => npgsql.CommandTimeout(300));
     }
     else
     {
@@ -28,9 +29,10 @@ builder.Services.AddSingleton<BenchmarkRunnerService>();
 
 var app = builder.Build();
 
-// Initialer Startup-Check & Auto-Seeding von 100 Schülern, damit das Dashboard sofort Daten zeigt
-using (var startupScope = app.Services.CreateScope())
+// Initialer Startup-Check & Auto-Seeding von 100 Schülern, damit das Dashboard sofort Daten zeigt (im CLI-Benchmark-Modus übersprungen)
+if (!args.Contains("--cli-benchmark"))
 {
+    using var startupScope = app.Services.CreateScope();
     var mongoSvc = startupScope.ServiceProvider.GetRequiredService<MongoPersistenceService>();
     var sqlSvc = startupScope.ServiceProvider.GetRequiredService<SqlPersistenceService>();
     var genSvc = startupScope.ServiceProvider.GetRequiredService<DataGeneratorService>();
@@ -64,7 +66,8 @@ app.MapGet("/api/status", async (MongoPersistenceService mongo, SqlPersistenceSe
     {
         mongoConnected = isConnected,
         mongoMessage = msg,
-        mongoConnectionString = mongo.GetCurrentConnectionString()
+        mongoConnectionString = mongo.GetCurrentConnectionString(),
+        mongoAtlasConnection = mongo.GetAtlasConnectionString()
     });
 });
 
@@ -82,6 +85,11 @@ app.MapPost("/api/seed/{count:int}", async (int count, DataGeneratorService gen,
     var batch = gen.GenerateData(safeCount);
     long sqlMs = await sql.InsertBatchAsync(batch);
     long mongoMs = await mongo.InsertEmbeddedBatchAsync(batch.MongoEmbeddedStudents, withIndex: true);
+    if (safeCount <= 10000)
+    {
+        await mongo.InsertReferencedBatchAsync(batch);
+    }
+    await mongo.InsertWithJsonSchemaAsync(batch.MongoEmbeddedStudents);
 
     return Results.Ok(new
     {

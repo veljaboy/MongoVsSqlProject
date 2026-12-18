@@ -31,13 +31,23 @@ public class SqlPersistenceService
     /// </summary>
     public async Task<long> InsertBatchAsync(GeneratedBatchData data)
     {
-        await ResetAndEnsureCreatedAsync();
-
-        var sw = Stopwatch.StartNew();
         await using var db = await _contextFactory.CreateDbContextAsync();
-        db.ChangeTracker.AutoDetectChangesEnabled = false;
+        await db.Database.EnsureCreatedAsync();
 
         await using var tx = await db.Database.BeginTransactionAsync();
+
+        if (db.Database.IsNpgsql())
+        {
+            await db.Database.ExecuteSqlRawAsync("SELECT pg_advisory_xact_lock(424242);");
+        }
+
+        await db.ReligionEnrollments.ExecuteDeleteAsync();
+        await db.Students.ExecuteDeleteAsync();
+        await db.SchoolClasses.ExecuteDeleteAsync();
+        await db.Religions.ExecuteDeleteAsync();
+
+        var sw = Stopwatch.StartNew();
+        db.ChangeTracker.AutoDetectChangesEnabled = false;
 
         await db.Religions.AddRangeAsync(data.SqlReligions);
         await db.SchoolClasses.AddRangeAsync(data.SqlClasses);
@@ -76,6 +86,7 @@ public class SqlPersistenceService
 
         var list = await db.Students
             .AsNoTracking()
+            .AsSplitQuery()
             .Include(s => s.SchoolClass)
             .Include(s => s.Enrollments)
                 .ThenInclude(e => e.Religion)
@@ -95,6 +106,7 @@ public class SqlPersistenceService
 
         var list = await db.Students
             .AsNoTracking()
+            .AsSplitQuery()
             .Include(s => s.SchoolClass)
             .Include(s => s.Enrollments)
                 .ThenInclude(e => e.Religion)
@@ -225,11 +237,16 @@ public class SqlPersistenceService
                 ReligionCode = g.Key.ReligionCode,
                 ReligionName = g.Key.ReligionName,
                 StudentCount = g.Count(),
-                AverageGrade = Math.Round(g.Average(x => x.Grade), 2)
+                AverageGrade = g.Average(x => (double)x.Grade)
             })
             .OrderBy(r => r.SchoolYear)
             .ThenByDescending(r => r.StudentCount)
             .ToListAsync();
+
+        foreach (var item in query)
+        {
+            item.AverageGrade = Math.Round(item.AverageGrade, 2);
+        }
 
         sw.Stop();
         return (sw.ElapsedMilliseconds, query);

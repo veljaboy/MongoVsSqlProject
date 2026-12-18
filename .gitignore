@@ -10,3 +10,6 @@ out_*/
 *.db
 *.db-shm
 *.db-wal
+
+# Local secrets / overrides
+appsettings.Development.json

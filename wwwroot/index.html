@@ -39,6 +39,9 @@
             </div>
         </header>
 
+        <!-- Globales Status-Banner (sichtbar in jedem Tab) -->
+        <div id="globalStatusBanner" class="hidden px-4 py-2 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs font-medium"></div>
+
         <!-- Navigation Tabs -->
         <div class="flex flex-wrap gap-2 border-b border-slate-700 pb-3">
             <button onclick="switchTab('tab-benchmark')" id="btn-tab-benchmark" class="px-4 py-2 rounded-lg bg-emerald-600 text-white font-semibold text-sm">
@@ -181,6 +184,8 @@
                                     <option value="RK">RK - Röm.-Kath.</option>
                                     <option value="EV">EV - Evangelisch</option>
                                     <option value="ISL">ISL - Islamisch</option>
+                                    <option value="ORTH">ORTH - Orthodox</option>
+                                    <option value="BUD">BUD - Buddhistisch</option>
                                 </select>
                             </div>
                             <div>
@@ -197,6 +202,7 @@
                                 Reset
                             </button>
                         </div>
+                        <p id="crudStatusMsg" class="text-xs text-emerald-400 hidden"></p>
                     </div>
                 </div>
 
@@ -287,7 +293,7 @@
                 <div class="card p-5 space-y-4">
                     <div class="flex items-center justify-between border-b border-slate-700 pb-3">
                         <div>
-                            <span class="px-2 py-0.5 text-[10px] font-bold uppercase rounded badge-sql">Relationale DB (EF Core / SQLite)</span>
+                            <span class="px-2 py-0.5 text-[10px] font-bold uppercase rounded badge-sql">Relationale DB (EF Core / PostgreSQL)</span>
                             <h2 class="text-lg font-bold text-white mt-1">SQL Tabellen-Viewer (4 verknüpfte Tabellen)</h2>
                         </div>
                         <button onclick="loadSqlInspector()" class="px-3 py-1.5 rounded bg-blue-600 hover:bg-blue-500 text-xs font-bold text-white">
@@ -350,6 +356,13 @@
                 } else {
                     badge.textContent = 'MongoDB Offline (' + data.mongoMessage + ')';
                     badge.className = 'px-3 py-1 text-xs font-semibold rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/40';
+                }
+                const cloudInput = document.getElementById('cloudUriInput');
+                const curVal = (cloudInput.value || '').trim();
+                if (data.mongoAtlasConnection && (!curVal || (!curVal.startsWith('mongodb://') && !curVal.startsWith('mongodb+srv://')))) {
+                    cloudInput.value = data.mongoAtlasConnection;
+                    document.getElementById('optCloud').checked = true;
+                    toggleCloudInput();
                 }
             } catch (e) {
                 console.error(e);
@@ -449,7 +462,11 @@
                 <div class="mt-1"><strong>Gesetzte Indizes:</strong> <code class="text-teal-300">${(data.indexes || []).join(' , ')}</code></div>
             `;
 
-            document.getElementById('mongoRawJsonContainer').textContent = (data.documentsJson || []).join('\n\n// ------------------------------------------------------------------\n\n');
+            if (!data.documentsJson || data.documentsJson.length === 0) {
+                document.getElementById('mongoRawJsonContainer').textContent = '// Diese Collection enthält aktuell 0 Dokumente. Klicke oben auf "Seed 100 Datensätze".';
+            } else {
+                document.getElementById('mongoRawJsonContainer').textContent = data.documentsJson.join('\n\n// ------------------------------------------------------------------\n\n');
+            }
         }
 
         function toggleCloudInput() {
@@ -459,12 +476,28 @@
 
         async function seedDatabase(count) {
             const btnMsg = document.getElementById('benchmarkProgressMsg');
-            btnMsg.textContent = `Befülle SQL & MongoDB mit ${count} Datensätzen...`;
+            const banner = document.getElementById('globalStatusBanner');
+            const loadingText = `Befülle SQL & alle MongoDB-Collections mit ${count} Datensätzen...`;
+            btnMsg.textContent = loadingText;
             btnMsg.classList.remove('hidden');
-            const res = await fetch(`/api/seed/${count}`, { method: 'POST' });
-            const data = await res.json();
-            btnMsg.textContent = `Fertig! ${data.seededCount} Schüler eingefügt (SQL: ${data.sqlInsertMs}ms | MongoDB: ${data.mongoInsertMs}ms).`;
-            loadMongoStudents();
+            banner.textContent = loadingText;
+            banner.classList.remove('hidden');
+
+            try {
+                const res = await fetch(`/api/seed/${count}`, { method: 'POST' });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const data = await res.json();
+                const doneText = `Fertig! ${data.seededCount} Schüler in SQL & alle MongoDB-Collections geladen (SQL: ${data.sqlInsertMs}ms | MongoDB: ${data.mongoInsertMs}ms).`;
+                btnMsg.textContent = doneText;
+                banner.textContent = doneText;
+                loadMongoStudents();
+                loadSqlInspector();
+                loadMongoInspector();
+            } catch (err) {
+                const errText = 'Fehler beim Seeding: ' + err.message;
+                btnMsg.textContent = errText;
+                banner.textContent = errText;
+            }
         }
 
         async function runBenchmarkSuite() {
@@ -501,10 +534,20 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload)
                 });
+                if (!res.ok) {
+                    const errText = await res.text();
+                    throw new Error(`HTTP ${res.status}${errText ? ': ' + errText : ''}`);
+                }
                 const report = await res.json();
 
                 document.getElementById('asciiConsoleOutput').textContent = report.combinedAsciiOutput;
                 renderBenchmarkTables(report);
+                if (report.sampleAggregationResults && report.sampleAggregationResults.length > 0) {
+                    renderUnwindRows(report.sampleAggregationResults);
+                }
+                if (report.schemaViolationTests && report.schemaViolationTests.length > 0) {
+                    renderSchemaTests(report.schemaViolationTests);
+                }
                 msg.textContent = 'Alle Laufzeitmessungen erfolgreich abgeschlossen!';
             } catch (err) {
                 msg.textContent = 'Fehler: ' + err.message;
@@ -521,12 +564,17 @@
             report.scaleResults.forEach(sr => {
                 const card = document.createElement('div');
                 card.className = 'card p-5 space-y-4';
+                const hasCloud = sr.rows.some(r => r.mongoCloudMs !== null && r.mongoCloudMs !== undefined);
 
                 let rowsHtml = '';
                 sr.rows.forEach(r => {
                     const fasterBadge = r.sqlMs < r.mongoEmbeddedMs
                         ? '<span class="px-2 py-0.5 rounded text-xs badge-sql">SQL schneller</span>'
                         : '<span class="px-2 py-0.5 rounded text-xs badge-mongo">Mongo schneller</span>';
+
+                    const cloudCell = hasCloud
+                        ? `<td class="p-2.5 text-cyan-300 font-mono">${r.mongoCloudMs !== null && r.mongoCloudMs !== undefined ? r.mongoCloudMs + ' ms' : '-'}</td>`
+                        : '';
 
                     rowsHtml += `
                         <tr class="hover:bg-slate-800/60">
@@ -536,10 +584,13 @@
                             <td class="p-2.5 text-teal-300 font-mono">${r.mongoIndexedMs !== null ? r.mongoIndexedMs + ' ms' : '-'}</td>
                             <td class="p-2.5 text-amber-300 font-mono">${r.mongoReferencedMs !== null ? r.mongoReferencedMs + ' ms' : '-'}</td>
                             <td class="p-2.5 text-purple-300 font-mono">${r.mongoSchemaMs !== null ? r.mongoSchemaMs + ' ms' : '-'}</td>
+                            ${cloudCell}
                             <td class="p-2.5 text-slate-400 font-mono">${r.affectedOrReturnedCount}</td>
                             <td class="p-2.5">${fasterBadge}</td>
                         </tr>`;
                 });
+
+                const cloudHeader = hasCloud ? '<th class="p-2.5">Mongo Cloud (+0.5)</th>' : '';
 
                 card.innerHTML = `
                     <div class="flex items-center justify-between border-b border-slate-700 pb-2">
@@ -556,6 +607,7 @@
                                     <th class="p-2.5">Mongo MIT Index (+1.0)</th>
                                     <th class="p-2.5">Mongo Referencing (+1.0)</th>
                                     <th class="p-2.5">Mongo $jsonSchema (+0.75)</th>
+                                    ${cloudHeader}
                                     <th class="p-2.5">Treffer / Zeilen</th>
                                     <th class="p-2.5">Vergleich</th>
                                 </tr>
@@ -567,6 +619,9 @@
             });
         }
 
+        let loadedCrudStudents = new Map();
+        let editingStudent = null;
+
         async function loadMongoStudents() {
             const city = document.getElementById('filterCityInput').value;
             const search = document.getElementById('filterSearchInput').value;
@@ -574,10 +629,12 @@
             const res = await fetch(url);
             const list = await res.json();
 
+            loadedCrudStudents.clear();
             const tbody = document.getElementById('crudStudentsTableBody');
             tbody.innerHTML = '';
 
             list.forEach(s => {
+                loadedCrudStudents.set(s.id, s);
                 const enrollBadges = (s.enrollments || []).map(e =>
                     `<span class="inline-block px-2 py-0.5 mr-1 mb-1 rounded bg-slate-800 border border-slate-700 text-[11px]">${e.schoolYear}: <strong>${e.religionCode}</strong> (Note ${e.grade})</span>`
                 ).join('');
@@ -592,14 +649,17 @@
                     <td class="p-2.5">${s.schoolClass?.name || ''} <span class="text-slate-400">(${s.schoolClass?.department || ''})</span></td>
                     <td class="p-2.5">${enrollBadges}</td>
                     <td class="p-2.5 text-right space-x-1">
-                        <button onclick='fillCrudForm(${JSON.stringify(s).replace(/'/g, "&#39;")})' class="px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 text-xs">Edit</button>
+                        <button onclick="editStudentById('${s.id}')" class="px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 text-xs">Edit</button>
                         <button onclick="deleteStudentCrud('${s.id}')" class="px-2 py-1 rounded bg-rose-700 hover:bg-rose-600 text-xs text-white">Delete</button>
                     </td>`;
                 tbody.appendChild(tr);
             });
         }
 
-        function fillCrudForm(s) {
+        function editStudentById(id) {
+            const s = loadedCrudStudents.get(id);
+            if (!s) return;
+            editingStudent = s;
             document.getElementById('crudId').value = s.id;
             document.getElementById('crudFirstName').value = s.firstName;
             document.getElementById('crudLastName').value = s.lastName;
@@ -615,73 +675,108 @@
         }
 
         function clearCrudForm() {
+            editingStudent = null;
             document.getElementById('crudId').value = '';
+            document.getElementById('crudFirstName').value = 'Ayana';
+            document.getElementById('crudLastName').value = 'Muster';
+            document.getElementById('crudCity').value = 'Wien';
+            document.getElementById('crudGpa').value = '420';
+            document.getElementById('crudClassName').value = '5AHIF-001';
+            document.getElementById('crudDepartment').value = 'Informatik';
+            document.getElementById('crudYear').value = '2026/27';
+            document.getElementById('crudRelCode').value = 'ETH';
+            document.getElementById('crudGrade').value = '1';
+        }
+
+        function showCrudStatus(text, isError = false) {
+            const el = document.getElementById('crudStatusMsg');
+            el.textContent = text;
+            el.className = isError ? 'text-xs text-rose-400' : 'text-xs text-emerald-400';
+            el.classList.remove('hidden');
         }
 
         async function saveStudentCrud() {
             const id = document.getElementById('crudId').value.trim();
+            const isUpdate = Boolean(id && editingStudent && editingStudent.id === id);
+            const firstName = document.getElementById('crudFirstName').value.trim();
+            const lastName = document.getElementById('crudLastName').value.trim();
             const relCode = document.getElementById('crudRelCode').value;
-            const relNames = { 'ETH': 'Ethik', 'RK': 'Römisch-Katholisch', 'EV': 'Evangelisch', 'ISL': 'Islamisch' };
+            const relNames = { 'ETH': 'Ethik', 'RK': 'Römisch-Katholisch', 'EV': 'Evangelisch', 'ISL': 'Islamisch', 'ORTH': 'Orthodox', 'BUD': 'Buddhistisch' };
+            const relTeachers = { 'ETH': 'Dr. Claudia Hofer', 'RK': 'Mag. Thomas Berger', 'EV': 'Mag. Sabine Lindner', 'ISL': 'MMag. Karim Yilmaz', 'ORTH': 'Mag. Nikolaos Papadopoulos', 'BUD': 'Mag. Lukas Chen' };
+
+            const updatedFirstEnrollment = {
+                schoolYear: document.getElementById('crudYear').value,
+                religionCode: relCode,
+                religionName: relNames[relCode] || relCode,
+                teacherName: relTeachers[relCode] || 'Mag. Stammlehrer',
+                grade: parseInt(document.getElementById('crudGrade').value || '1'),
+                isSignedOff: true
+            };
+
+            const existingRestEnrollments = isUpdate && Array.isArray(editingStudent.enrollments)
+                ? editingStudent.enrollments.slice(1)
+                : [];
 
             const payload = {
                 id: id,
-                studentId: 999,
-                firstName: document.getElementById('crudFirstName').value,
-                lastName: document.getElementById('crudLastName').value,
-                email: `${document.getElementById('crudFirstName').value.toLowerCase()}@htl-dbi.at`,
-                birthDate: new Date().toISOString(),
-                city: document.getElementById('crudCity').value,
+                studentId: isUpdate ? editingStudent.studentId : 0,
+                firstName: firstName,
+                lastName: lastName,
+                email: isUpdate ? editingStudent.email : `${firstName.toLowerCase()}.${lastName.toLowerCase()}@htl-dbi.at`,
+                birthDate: isUpdate ? editingStudent.birthDate : new Date().toISOString(),
+                city: document.getElementById('crudCity').value.trim(),
                 gpaPoints: parseInt(document.getElementById('crudGpa').value || '300'),
                 schoolClass: {
-                    classId: 1,
-                    name: document.getElementById('crudClassName').value,
-                    department: document.getElementById('crudDepartment').value,
-                    headTeacher: 'Prof. Neubauer',
-                    roomNumber: 101
+                    classId: isUpdate ? (editingStudent.schoolClass?.classId ?? 1) : 1,
+                    name: document.getElementById('crudClassName').value.trim(),
+                    department: document.getElementById('crudDepartment').value.trim(),
+                    headTeacher: isUpdate ? (editingStudent.schoolClass?.headTeacher ?? 'Prof. Neubauer') : 'Prof. Neubauer',
+                    roomNumber: isUpdate ? (editingStudent.schoolClass?.roomNumber ?? 101) : 101
                 },
-                enrollments: [
-                    {
-                        schoolYear: document.getElementById('crudYear').value,
-                        religionCode: relCode,
-                        religionName: relNames[relCode] || relCode,
-                        teacherName: 'Mag. Stammlehrer',
-                        grade: parseInt(document.getElementById('crudGrade').value || '1'),
-                        isSignedOff: true
-                    }
-                ]
+                enrollments: [updatedFirstEnrollment, ...existingRestEnrollments]
             };
 
-            if (id) {
-                await fetch(`/api/mongo/students/${encodeURIComponent(id)}`, {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
-                });
-            } else {
-                await fetch('/api/mongo/students', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
-                });
+            try {
+                let res;
+                if (isUpdate) {
+                    res = await fetch(`/api/mongo/students/${encodeURIComponent(id)}`, {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                } else {
+                    res = await fetch('/api/mongo/students', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                }
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const saved = await res.json();
+                clearCrudForm();
+                showCrudStatus(isUpdate ? `✓ Dokument ${saved.id} erfolgreich aktualisiert.` : `✓ Neues Dokument ${saved.id} angelegt.`);
+                await loadMongoStudents();
+            } catch (err) {
+                showCrudStatus('Fehler beim Speichern: ' + err.message, true);
             }
-            clearCrudForm();
-            loadMongoStudents();
         }
 
         async function deleteStudentCrud(id) {
-            await fetch(`/api/mongo/students/${encodeURIComponent(id)}`, { method: 'DELETE' });
-            loadMongoStudents();
+            try {
+                const res = await fetch(`/api/mongo/students/${encodeURIComponent(id)}`, { method: 'DELETE' });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                if (editingStudent && editingStudent.id === id) clearCrudForm();
+                showCrudStatus(`✓ Dokument ${id} gelöscht.`);
+                await loadMongoStudents();
+            } catch (err) {
+                showCrudStatus('Fehler beim Löschen: ' + err.message, true);
+            }
         }
 
-        async function runUnwindBonus() {
-            const res = await fetch('/api/bonus/unwind-aggregation', { method: 'POST' });
-            const data = await res.json();
-            document.getElementById('unwindTimingBadge').innerHTML =
-                `Laufzeitvergleich: <strong class="text-blue-400">SQL GROUP BY &amp; JOIN: ${data.sqlElapsedMs} ms</strong> vs. <strong class="text-emerald-400">MongoDB $unwind + $group: ${data.mongoElapsedMs} ms</strong>`;
-
+        function renderUnwindRows(results) {
             const tbody = document.getElementById('unwindTableBody');
             tbody.innerHTML = '';
-            data.results.forEach(r => {
+            results.forEach(r => {
                 tbody.innerHTML += `
                     <tr>
                         <td class="p-2 font-mono">${r.schoolYear}</td>
@@ -693,13 +788,10 @@
             });
         }
 
-        async function runSchemaViolationBonus() {
-            const res = await fetch('/api/bonus/schema-violations', { method: 'POST' });
-            const data = await res.json();
+        function renderSchemaTests(tests) {
             const container = document.getElementById('schemaTestsContainer');
             container.innerHTML = '';
-
-            data.tests.forEach(t => {
+            tests.forEach(t => {
                 container.innerHTML += `
                     <div class="p-3 rounded bg-slate-900 border ${t.wasRejectedAsExpected ? 'border-emerald-600/50' : 'border-rose-600'}">
                         <div class="font-bold ${t.wasRejectedAsExpected ? 'text-emerald-400' : 'text-rose-400'}">
@@ -708,6 +800,20 @@
                         <div class="text-slate-400 font-mono text-[11px] mt-1 break-all">${t.errorMessage}</div>
                     </div>`;
             });
+        }
+
+        async function runUnwindBonus() {
+            const res = await fetch('/api/bonus/unwind-aggregation', { method: 'POST' });
+            const data = await res.json();
+            document.getElementById('unwindTimingBadge').innerHTML =
+                `Laufzeitvergleich: <strong class="text-blue-400">SQL GROUP BY &amp; JOIN: ${data.sqlElapsedMs} ms</strong> vs. <strong class="text-emerald-400">MongoDB $unwind + $group: ${data.mongoElapsedMs} ms</strong>`;
+            renderUnwindRows(data.results);
+        }
+
+        async function runSchemaViolationBonus() {
+            const res = await fetch('/api/bonus/schema-violations', { method: 'POST' });
+            const data = await res.json();
+            renderSchemaTests(data.tests);
         }
 
         checkStatus();
