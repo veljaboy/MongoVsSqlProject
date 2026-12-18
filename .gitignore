@@ -1,0 +1,12 @@
+# .NET build & IDE artifacts
+bin/
+obj/
+out_*/
+.vs/
+*.user
+*.suo
+
+# Local SQLite database files
+*.db
+*.db-shm
+*.db-wal
